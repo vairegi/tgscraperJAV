@@ -1,4 +1,41 @@
 ================================================================================
+v64 - EVERY OFFICIAL TELEGRAM LINK DOMAIN + 3-WIDE /targets KEYBOARD
+================================================================================
+Files changed: scraper.py, flow.py, richboard.py (README.md, README_PATCH.txt
+updated). Replace all three Python files in the repo root and redeploy Render.
+No Mongo migration, environment change, laptop update or bridge reinstall.
+
+BYPASS LINKS (t.me / telegram.me / telegram.dog / telegram.org)
+- The bypass bot's reply may serve the same deep link on any official Telegram
+  host. It now parses on all of them, with or without https://, with or without
+  a leading www., with the payload in the ?start= query or in the
+  /start/<payload> path, and as the tg://resolve?domain=...&start=... app link.
+- Every form is normalised to ONE canonical pair (bot username, payload) inside
+  scraper.parse_tg_start / iter_tg_starts before the flow uses it. The payload
+  keeps its exact case and bytes and is never logged.
+- The same normalisation is used for the Download button, caption-mode links,
+  the group's Open-link button, the bypass reply harvest, and LINK_BOT's final
+  media-bot link. The final-link wait no longer looks for the literal "t.me/".
+- Nothing else is loosened: the username/payload character rules, rejection of
+  developer/credit links without a payload, /domainbypass routing, the 2-attempt
+  retry + admin alert policy and the existing log stages are unchanged.
+
+/targets KEYBOARD
+- 3 Pause/Resume buttons per row instead of 2. The last row keeps only the
+  buttons that are left: two targets stay a 2-wide row, a single one stays one
+  full-width button, then the Refresh row. Same texts, styles, callbacks,
+  numbering and order; the first board and every Refresh/toggle edit share the
+  single keyboard builder, so they always agree.
+
+TESTED
+- 47 sandbox tests pass on this tree: every accepted/rejected URL form, the
+  keyboard layout for 1..34 targets, and a full mocked process_post run in which
+  both the bypass bot and the media bot answer on telegram.dog.
+- The flow and keyboard tests fail on a pristine checkout of 1df2691, so they
+  do reproduce the reported failures.
+- Telegram I/O, Render and MongoDB were mocked, not exercised live.
+
+================================================================================
 v63 - PER-TARGET DUPLICATE CHECK SWITCH + CLEANER HELP
 ================================================================================
 Files changed: bot.py, botapi.py, db.py (README.md, README_PATCH.txt updated).
@@ -413,6 +450,8 @@ With 2+ sessions (`STRING_SESSION`, `STRING_SESSION2`, …) the scraper no longe
 
 ## Bypass routing (v39)
 Each captured short link's **domain** picks its bypass bot: a `/domainbypass` rule sends it ONLY to that bot, while any other link tries each pool bot (`/bypass` + `/addbypass`) in order, then `/altbypass` as the last resort. Every bot gets **2 attempts**; a 2nd failure fires an instant ⚠️ **Bypass Failure Alert** to the owner + all `/addadmin` admins (failed link, bypass bot, userbot, target channel, post msg id), and the post is skipped per the normal error policy — no crash, no stuck loop.
+
+**Link hosts (v64):** a bypassed deep link is accepted on every official Telegram host — `t.me`, `telegram.me`, `telegram.dog`, `telegram.org` — with or without `https://` and `www.`, with the payload in `?start=` or in the `/start/<payload>` path, or as `tg://resolve?domain=…&start=…`. All forms normalise to one `(bot username, payload)` pair before the flow uses them; the Download button, caption links, group Open-link button, bypass reply and LINK_BOT's final media link all go through the same parser.
 
 ## Multi-session later
 `session_manager.py` already round-robins — add more StringSessions to scale.

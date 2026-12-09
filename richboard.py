@@ -8,8 +8,9 @@ so the Telethon control bot keeps receiving updates (incl. the board's button
 taps via events.CallbackQuery) exactly as before.
 
 Board features (v38):
-  * 2-column button grid — Pause/Resume buttons pair up side-by-side; an odd
-    last button goes full-width on its own row; Refresh is always last row.
+  * Pause/Resume button grid — v64: 3 buttons per row; a leftover row of 2
+    keeps two buttons and a single leftover button stays full-width; Refresh
+    is always the last row.
   * In-place refresh — tapping a button EDITS the same board message
     (editMessageText with rich_message) instead of cluttering the chat.
   * Board expiry — buttons stop working after BOARD_TTL seconds; a late tap
@@ -143,9 +144,16 @@ async def send_table(chat_id, heading=None, rows=None, footer=None, retries=2):
 # ---------------------------------------------------------------------------
 # board construction
 # ---------------------------------------------------------------------------
+# v64: 3 buttons per row (the owner's screenshot). The final row keeps only
+# the buttons that are actually left, so 3N+2 targets end as a 2-wide row and
+# 3N+1 as a single full-width button — same buttons, same callbacks, same order.
+TARGET_BTN_PER_ROW = 3
+
+
 def _grid_keyboard(rows):
-    """2-column Pause/Resume grid. An odd leftover goes full-width on its own
-    row; Refresh always occupies the final full-width row."""
+    """3-column Pause/Resume grid. A short leftover row keeps its own width
+    (2 buttons -> 2-wide, 1 -> one full-width); Refresh always occupies the
+    final full-width row."""
     btns = []
     for r in rows:
         if r.get("paused"):
@@ -154,7 +162,8 @@ def _grid_keyboard(rows):
         else:
             btns.append({"text": f"⏸ Pause {r['n']}", "style": "danger",
                          "callback_data": f"{CB_TOGGLE}{r['n']}"})
-    grid = [btns[i:i + 2] for i in range(0, len(btns), 2)]  # pairs; odd->1-wide
+    n = TARGET_BTN_PER_ROW
+    grid = [btns[i:i + n] for i in range(0, len(btns), n)]  # 3 per row; short last row
     grid.append([{"text": "🔄 Refresh", "style": "primary",
                   "callback_data": CB_REFRESH}])
     return grid

@@ -95,14 +95,88 @@ def why_not_post(msg, link_mode="button", link_trigger=None):
     return ""
 
 
-TG_LINK_RE = re.compile(r"(?<![\w./@-])(?:https?://)?(?:t\.me|telegram\.me)/([A-Za-z0-9_]+)\?start=([A-Za-z0-9_\-]+)", re.I)
+# ---------------- v64: every official Telegram link host ----------------
+# The same bot deep link is published on t.me, telegram.me and telegram.dog
+# (and, for completeness, telegram.org). A bypass bot's reply may use ANY of
+# them, with or without the scheme, with or without a leading "www.", with the
+# payload in the ?start= query or in the /start/<payload> path, or as the
+# tg://resolve?domain=…&start=… app deep link. Everything below normalises all
+# of those to ONE canonical pair (bot username, payload) so no downstream step
+# ever has to look at the raw URL shape again.
+TG_HOSTS = ("t.me", "telegram.me", "telegram.dog", "telegram.org")
+_TG_HOST = r"(?:t\.me|telegram\.me|telegram\.dog|telegram\.org)"
+_USERNAME_RE = re.compile(r"[A-Za-z0-9_]+")
+_PAYLOAD_RE = re.compile(r"[A-Za-z0-9_\-]+")
+
+# Web deep link: [scheme]://[www.]host/<user>[/<app or start>][/][?start=<payload>]
+#               or [scheme]://[www.]host/<user>/start/<payload>
+# tg://resolve?domain=<user>&start=<payload> is the second alternation.
+TG_START_RE = re.compile(
+    r"(?<![\w./@-])(?:"
+    r"(?:https?://)?(?:www\.)?" + _TG_HOST + r"/([A-Za-z0-9_]+)"
+    r"(?:/[A-Za-z0-9_]+)?/?"
+    r"(?:\?start=([A-Za-z0-9_\-]+)|/start/([A-Za-z0-9_\-]+))"
+    r"|tg://resolve\?([^\s<>\"']+)"
+    r")", re.I)
+
+# Any Telegram LINK of any host (payload optional) — used only as a "does this
+# message carry a Telegram link at all?" filter, never for parsing.
+TG_ANY_RE = re.compile(
+    r"(?<![\w./@-])(?:(?:https?://)?(?:www\.)?" + _TG_HOST + r"/|tg://resolve\?)",
+    re.I)
+
+# Backwards-compatible alias: the deep-link finder keeps its old name.
+TG_LINK_RE = TG_START_RE
 URL_RE = re.compile(r"https?://\S+")
 C_LINK_RE = re.compile(r"(?:https?://)?t\.me/c/(\d+)/(\d+)")
 
 
+def _tg_query(qs):
+    """Tiny query-string splitter (no percent-decoding: the payload is an
+    opaque token whose case and bytes must survive untouched)."""
+    out = {}
+    for part in (qs or "").split("&"):
+        if "=" in part:
+            k, _, v = part.partition("=")
+            out.setdefault(k.strip().lower(), v.strip())
+    return out
+
+
+def _tg_resolve_parts(qs):
+    """tg://resolve?domain=<user>&start=<payload> -> (user, payload) or None."""
+    q = _tg_query(qs)
+    user = (q.get("domain") or "").lstrip("@")
+    payload = q.get("start") or ""
+    if _USERNAME_RE.fullmatch(user) and _PAYLOAD_RE.fullmatch(payload):
+        return user, payload
+    return None
+
+
+def iter_tg_starts(text):
+    """Every official Telegram bot deep link in `text`, in the order it
+    appears, already normalised to (username, payload)."""
+    for m in TG_START_RE.finditer(text or ""):
+        if m.group(4) is not None:                    # tg://resolve?...
+            parts = _tg_resolve_parts(m.group(4))
+            if parts:
+                yield parts
+        else:                                         # web form
+            yield (m.group(1), m.group(2) or m.group(3))
+
+
 def parse_tg_start(text):
-    m = TG_LINK_RE.search(text or "")
-    return (m.group(1), m.group(2)) if m else (None, None)
+    """Canonical (username, payload) of the first Telegram bot deep link in
+    `text`, or (None, None). Same rules as before — a username and a non-empty
+    payload are required — now accepted on every official Telegram host and in
+    every equivalent form of the same deep link."""
+    return next(iter_tg_starts(text), (None, None))
+
+
+def has_tg_link(text):
+    """True when `text` mentions any official Telegram link (payload optional).
+    Used as the "wait for a Telegram link" filter, so a mirror host matches
+    exactly like t.me always did."""
+    return bool(TG_ANY_RE.search(text or ""))
 
 
 def first_url(text):

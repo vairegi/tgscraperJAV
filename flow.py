@@ -13,15 +13,12 @@ import asyncio, logging, re, time
 from telethon.tl.types import User
 from config import (BTN_DOWNLOAD, BTN_SHORT_LINK, BTN_OPEN_LINK, FUBUKI_BOT, MEDIA_BOT,
                     ADMIN_USER_ID, WAIT_BOT_REPLY, WAIT_BYPASS_REPLY, POLL_INTERVAL, STEP_DELAY)
-from scraper import (find_button, parse_tg_start, first_url, norm, is_video_msg, is_srt_msg,
+from scraper import (find_button, parse_tg_start, iter_tg_starts, has_tg_link,
+                     first_url, norm, is_video_msg, is_srt_msg,
                      find_caption_url, is_image_msg,  # v42: caption links + keepimages
                      match_domain_rule)  # v39: domain-based bypass routing
 import db as DB
 import forwarder
-
-# any tg link (with or without scheme) — used to harvest URLs from a bot's
-# formatted reply that may embed several links (Original + Bypassed + credits)
-_TG_URL_RE = re.compile(r"(?<![\w./@-])(?:https?://)?(?:t\.me|telegram\.me)/[A-Za-z0-9_]+(?:\?start=[A-Za-z0-9_\-]+)?", re.I)
 
 class Abort(Exception):
     pass
@@ -171,19 +168,20 @@ def _msg_urls(m):
     return urls
 
 
-def _bypass_start_urls(message):
-    """v62: extract only usable starts, never developer/update-channel credits.
-    Labels/quote formatting are irrelevant; payload bytes retain their case.
-    """
+def _bypass_starts(message):
+    """v62/v64: extract only usable starts, never developer/update-channel
+    credits. Labels/quote formatting is irrelevant, and every official
+    Telegram host and deep-link form is normalised here to ONE canonical
+    (bot username, payload) pair — the raw URL never leaves this function.
+    Payload bytes retain their case."""
     strings = [getattr(message, "message", None) or
                getattr(message, "text", None) or ""] + _msg_urls(message)
-    urls = []
+    starts = []
     for text in strings:
-        for url in _TG_URL_RE.findall(text):
-            bot, payload = parse_tg_start(url)
-            if bot and payload and url not in urls:
-                urls.append(url)
-    return urls
+        for bot, payload in iter_tg_starts(text):
+            if bot and payload and (bot, payload) not in starts:
+                starts.append((bot, payload))
+    return starts
 
 
 async def _wait_bypass_reply(client, endpoint, after_id, timeout):
@@ -198,28 +196,32 @@ async def _wait_bypass_reply(client, endpoint, after_id, timeout):
                               key=lambda m: m.id, reverse=True):
             if getattr(message, "out", False):
                 continue
-            urls = _bypass_start_urls(message)
-            shape = (message.id, bool(urls))
+            starts = _bypass_starts(message)
+            shape = (message.id, bool(starts))
             if shape not in seen:
                 seen.add(shape)
                 log.info("bypass-reply endpoint=%s msg=%s usable_starts=%s "
-                         "entities=%s rich=%s", endpoint, message.id, len(urls),
+                         "entities=%s rich=%s", endpoint, message.id, len(starts),
                          len(getattr(message, "entities", None) or []),
                          bool(getattr(message, "rich_message", None)))
-            if urls:
+            if starts:
                 return message
         await asyncio.sleep(POLL_INTERVAL)
     raise TimeoutError(f"no usable Telegram start link from {endpoint} within {timeout}s")
 
 
-async def _wait_new(client, entity, after_id, timeout, need_button=None, need_text=None):
+async def _wait_new(client, entity, after_id, timeout, need_button=None, need_text=None,
+                     need_tg_link=False):
     """Poll a chat for the oldest message with id > after_id that matches filters.
     v55: fast bypass bots (Tobi ~1s) can answer and scroll PAST the tiny
     min_id window before the next poll — especially when the caller was busy
     (config wait / paused loop) so the 'after_id' baseline is already stale.
     Each poll now re-reads a WIDER slice of recent history (min_id is kept,
     but the limit is larger) so an already-arrived reply is matched on the
-    very next fetch instead of timing out for 60s."""
+    very next fetch instead of timing out for 60s.
+    v64: need_tg_link waits for a message that carries ANY official Telegram
+    link (t.me / telegram.me / telegram.dog / telegram.org / tg://), so a
+    mirror-host final link is no longer missed by a literal 't.me/' test."""
     deadline = time.time() + timeout
     while time.time() < deadline:
         if state.abort:
@@ -231,6 +233,9 @@ async def _wait_new(client, entity, after_id, timeout, need_button=None, need_te
             if need_text and norm(need_text) not in norm(m.text) \
                     and norm(need_text) not in norm(" ".join(_msg_urls(m))):
                 continue   # v54: also match links hidden in entities/buttons
+            if need_tg_link and not has_tg_link(
+                    (m.text or "") + "\n" + "\n".join(_msg_urls(m))):
+                continue   # v64: hidden entities/buttons counted too
             return m
         await asyncio.sleep(POLL_INTERVAL)
     raise TimeoutError(f"no matching reply in chat {entity} within {timeout}s")
@@ -330,7 +335,7 @@ async def _bypass_once(client, endpoint, short_link, link_bot, msg, worker_name=
         recent = []
     def _ok(m):
         if is_bot:
-            return not getattr(m, "out", False) and bool(_bypass_start_urls(m))
+            return not getattr(m, "out", False) and bool(_bypass_starts(m))
         return bool(find_button(m, BTN_OPEN_LINK))
     bm = next((m for m in reversed(recent) if _ok(m)), None)
     if bm is None:
@@ -361,19 +366,17 @@ async def _bypass_once(client, endpoint, short_link, link_bot, msg, worker_name=
 
     if is_bot:
         # formatted reply, e.g. '◈ Bypassed Link ➤ https://t.me/<bot>?start=...'
-        # — harvest every t.me URL; prefer the ?start= deep link (that IS the
-        # bypassed one); '@credit' usernames are not t.me URLs so ignored.
-        # v54: harvest the t.me deep link from text AND entities AND buttons
-        # (collapsible-quote / inline-hyperlink replies, Tobi-Bypass-Bot style).
-        # Raw (un-normalized) strings, so the case-sensitive ?start= payload
-        # keeps its exact mixed case.
-        urls = _bypass_start_urls(bm)
-        bypassed_url = urls[-1] if urls else None
-        if not bypassed_url:
-            raise BypassFailed(f"bypass bot {endpoint} replied with no t.me link")
-        new_bot, payload_in = parse_tg_start(bypassed_url)
-        if not new_bot:
-            raise BypassFailed(f"bypass bot reply URL {bypassed_url} isn't a t.me start link")
+        # — harvest every Telegram deep link; prefer the LAST one (that IS the
+        # bypassed one); '@credit' usernames are not links so they are ignored.
+        # v54: harvest from text AND entities AND buttons (collapsible-quote /
+        # inline-hyperlink replies, Tobi-Bypass-Bot style).
+        # v64: every official host/form normalises to (bot, payload) inside
+        # _bypass_starts, so the raw URL shape never reaches this point and the
+        # case-sensitive payload keeps its exact mixed case.
+        starts = _bypass_starts(bm)
+        if not starts:
+            raise BypassFailed(f"bypass bot {endpoint} replied with no Telegram start link")
+        new_bot, payload_in = starts[-1]
         log.info("post %s: bypass bot %s returned deep link -> @%s",
                  msg.id, endpoint, new_bot)
         if new_bot != link_bot:
@@ -741,8 +744,9 @@ async def process_post(client, cfg, msg, worker_name=None):
     media = None
     fm2 = None
     try:
+        # v64: any official Telegram host counts here, not just t.me.
         fm2 = await _wait_new(client, link_bot, base_f, WAIT_BOT_REPLY,
-                              need_text="t.me/")
+                              need_tg_link=True)
     except TimeoutError:
         fm2 = None
     if fm2 is not None and any(is_video_msg(mm) for mm in [fm2]):
