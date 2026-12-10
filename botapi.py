@@ -13,6 +13,7 @@ from config import (API_ID, API_HASH, BOT_TOKEN, ADMIN_USER_ID, BTN_SHORT_LINK,
 from telethon.errors import FloodWaitError
 import asyncio
 import difflib
+import html
 import logging
 import re
 import shlex
@@ -22,6 +23,8 @@ import db as DB
 import mtprotomgr as MTM
 import dedup  # v45/v46: DB2 duplicate-skip index + auto-index + alerts
 import richboard
+import logboard      # v65: live log-channel board (Bot API only)
+import sessionwizard # v65: /generatesession wizard
 from flow import state
 from telethon.tl.types import Channel, Chat, User
 
@@ -52,7 +55,10 @@ _CMDS = [
     ("altbypass","Last-resort fallback bypass — tried after every pool bot fails"),
     ("linkbutton", "List or add LINK_BOT button labels (no restart)"),
     ("targatelinkmode", "v42: target link mode: /targatelinkmode <n> button|caption [text]"),
-    ("waittime", "v59: delay following the bypassed link until the LINK_BOT link is Ns old: /waittime <n> <s> (bare = list)"),
+    ("waittime", "v65: wait times with channel titles + latest post links; set several at once: /waittime 3 7 9 - 120s (bare = list)"),
+    ("addlogchannel", "v65: live board in a log channel showing what every userbot is doing (bare = status)"),
+    ("removelogchannel", "v65: remove the live log board and unset the log channel"),
+    ("generatesession", "v65: wizard that returns a Telethon StringSession (run it in this private chat)"),
     ("keepimages", "v42: collect media-bot images too: /keepimages on|off (global)"),
     ("removelinkbutton", "Remove a LINK_BOT button label by number"),
     ("goto",     "Set a target's start message (/goto <n> <msg> or link)"),
@@ -112,6 +118,7 @@ def _line_pages(lines, limit=3500):
 _HELP_SECTIONS = (
     ("Scraper controls", "start pause resume status current progress skip stop goto reset lastpost"),
     ("Targets and channels", "target targets targets_text deltarget setdb setdb2 adddb targatelinkmode waittime"),
+    ("Logs and sessions", "addlogchannel removelogchannel generatesession"),
     ("Duplicate checks", "disableduplicatescan enableduplicatescan scan4duplicates dupescan"),
     ("Bypass and download settings", "bypass addbypass removebypass bypasslist domainbypass deldomain altbypass linkbutton removelinkbutton keepimages probebypass"),
     ("DB2 caption cleanup", "avoid avoidtext removeavoid removegavoid replaceword removereplace"),
@@ -131,7 +138,14 @@ def _help_pages():
         "targets_text": "Show the same target numbers in a plain list.",
         "pause": "Pause all targets, or use /pause <n> to pause one.",
         "resume": "Resume all targets, or use /resume <n> to resume one.",
-        "waittime": "List timings or set a target delay: /waittime <n> <seconds>.",
+        "waittime": ("List every target's title (linked to its latest post) and wait time, "
+                     "or set them: /waittime <n> <seconds>, several at once: "
+                     "/waittime 3 7 9 - 120s."),
+        "addlogchannel": ("Live board in a log channel showing what each userbot is doing; "
+                          "one message, edited in place, only while work runs."),
+        "removelogchannel": "Turn the live log board off and unset the log channel.",
+        "generatesession": ("Wizard for a Telethon StringSession: API id, hash, phone, OTP, "
+                            "2FA password if needed; values deleted after 2 minutes."),
     })
     blocks = ["BOT HELP\nQuick start: /targets lists channel numbers. /status shows what is running.\n"
               "Duplicate checks: /disableduplicatescan lists status. "
@@ -160,6 +174,105 @@ def _parse_seconds(raw):
     if r.lstrip("-").isdigit():
         return max(0, int(r))
     return None
+
+
+# ---------------- v65: /waittime helpers (pure + Bot API only) ----------------
+WAIT_USAGE = ("Usage:\n"
+              "  /waittime                        — list every target\n"
+              "  /waittime <target #> <seconds>   — e.g. /waittime 2 120\n"
+              "  /waittime <#...> - <seconds>     — e.g. /waittime 30 29 34 - 100s\n"
+              "  /waittime refresh                — re-read the channel titles\n"
+              "0 = follow the bypassed link instantly (no wait).")
+
+
+def _parse_wait_set(arg, n):
+    """Parse the SETTING form of /waittime.
+    '2 120' / '3 - 0' / '30 29 34 - 100s' -> ([idxs], seconds).
+    Anything ambiguous ('30 29 34 100', a lone number, two numbers after the
+    separator) -> (None, usage). Target numbers are de-duplicated in order."""
+    toks = (arg or "").split()
+    seps = {"-", "=", ":", "->", "to"}
+    sep = next((i for i, t in enumerate(toks) if t in seps), None)
+    if sep is not None:
+        left, right = toks[:sep], toks[sep + 1:]
+        if not left or len(right) != 1 or not all(t.isdigit() for t in left):
+            return None, WAIT_USAGE
+        idxs = [int(t) for t in left]
+        raw_secs = right[0]
+    else:
+        if len(toks) != 2 or not toks[0].isdigit():
+            return None, WAIT_USAGE
+        idxs = [int(toks[0])]
+        raw_secs = toks[1]
+    secs = _parse_seconds(raw_secs)
+    if secs is None:
+        return None, f"⚠️ `{raw_secs}` isn't a number of seconds.\n" + WAIT_USAGE
+    idxs = list(dict.fromkeys(idxs))
+    bad = [i for i in idxs if not (1 <= i <= n)]
+    if bad:
+        return None, (f"⚠️ Target number(s) {' '.join(str(b) for b in bad)} don't exist "
+                      f"— this bot has 1-{n} (see /targets).")
+    return idxs, secs
+
+
+def _target_label_html(t):
+    """Target TITLE with its latest post link embedded (falls back to the id).
+    Everything is HTML-escaped — a title with & or < must not break parse_mode."""
+    title = (t.get("title") or "").strip()
+    link = t.get("link")
+    if title and link:
+        return (f'<a href="{html.escape(str(link), quote=True)}">'
+                f'{html.escape(title, quote=False)}</a>')
+    if title:
+        return html.escape(title, quote=False)
+    if link:
+        return (f'<a href="{html.escape(str(link), quote=True)}">'
+                f'{html.escape(str(t["id"]), quote=False)}</a>')
+    return f'<code>{html.escape(str(t["id"]), quote=False)}</code>'
+
+
+def _waittime_list_text(targets):
+    """The LIST. Reads only Mongo — no userbot, no Bot API call."""
+    lines = ["⏱ <b>Wait times</b> — the bypassed link is followed only once the "
+             "LINK_BOT's short link is at least Ns old:"]
+    missing = 0
+    for i, t in enumerate(targets):
+        w = int(t.get("wait_time") or 0)
+        label = _target_label_html(t)
+        if not t.get("title") and not t.get("link"):
+            missing += 1
+            label += " <i>(no title/link cached yet)</i>"
+        lines.append(f"{i + 1} — {label} — " + (f"<b>{w}s</b>" if w else "instant"))
+    if missing:
+        lines.append(f"\n{missing} target(s) have no cached title/link yet — they fill in "
+                     "on the next scan pass, or run /waittime refresh.")
+    lines.append("\nSet one: /waittime <n> <secs> · several: /waittime 3 7 9 - 120s\n"
+                 "0 = instant.")
+    return "\n".join(lines)
+
+
+async def _waittime_refresh_titles(targets):
+    """Re-read the channel TITLES through the Bot API (getChat) — a bot call,
+    never a userbot call. The post link stays whatever the scraper cached."""
+    ok_n, failed = 0, []
+    for t in targets:
+        ok, res = await richboard.api_call("getChat", {"chat_id": t["id"]})
+        title = (res or {}).get("title") if ok and isinstance(res, dict) else None
+        if title:
+            await DB.set_target_meta(t["id"], title=title)
+            ok_n += 1
+        else:
+            failed.append(t)
+    lines = [f"🔄 Titles refreshed from the Bot API: {ok_n}/{len(targets)}."]
+    if failed:
+        lines.append("Could not read the title of: "
+                     + ", ".join(f"{i + 1}" for i in range(len(targets))
+                                 if targets[i] in failed)
+                     + " (the bot isn't a member there — that is fine, titles also "
+                       "come from the scraper).")
+    lines.append("Post links are only ever cached by the scraper, so they need no "
+                 "refresh.")
+    return "\n".join(lines)
 _sm = [None]   # v40: SessionManager, set by register()
 _BG_TASKS = []  # v46: keep-alive refs for background tasks (DB2 tail-scan scheduler)
 log_mirror = logging.getLogger("db2mirror")
@@ -218,6 +331,26 @@ def _parse_chat_id(raw):
     if m:
         return int("-100" + m.group(1))
     return _parse_id(raw)
+
+
+_PUBLIC_TME = re.compile(r"^(?:https?://)?(?:www\.)?t\.me/([A-Za-z][A-Za-z0-9_]{3,})/?$")
+
+
+def _channel_arg(raw):
+    """v65: a chat reference from /addlogchannel — -100… id, @username, a
+    t.me/c/<id>/<msg> link or a public t.me/<username> link. None if unreadable."""
+    raw = (raw or "").strip()
+    m = C_LINK.search(raw)
+    if m:
+        return int("-100" + m.group(1))
+    m = _PUBLIC_TME.match(raw)
+    if m:
+        return "@" + m.group(1)
+    if raw.startswith("@"):
+        return raw
+    if re.fullmatch(r"-?\d+", raw):
+        return int(raw)
+    return None
 
 
 def _not_a_channel_msg(v, kind="channel"):
@@ -2072,13 +2205,15 @@ def register(scrape_client, sm=None):
         await DB.set_target_db(t["id"], dbid)
         await ev.reply(f"✅ Target {t['id']} now posts to DB {dbid}")
 
-    # ---------- v42: per-target link mode (button vs caption hyperlink) ----------
+    # ---------- v65: /waittime — linked titles + multi-target set ----------
     @bot.on(events.NewMessage(pattern=r"^/waittime(?:\s+([\s\S]+))?$"))
     async def waittime_cmd(ev):
-        """v59: /waittime -> list every target's wait time; /waittime <n> <s>
-        -> target #n holds the bypassed link until the LINK_BOT's short link is
-        at least <s> seconds old (a slow bypass is never delayed further).
-        0 = follow instantly (the pre-v59 behavior)."""
+        """v65: bare /waittime lists every target as
+        `1 — <title linked to its latest post> — 102s`, using metadata cached
+        in Mongo while a userbot was already working — listing never touches a
+        userbot. Setting keeps the v59 single form (/waittime 2 120) and adds
+        the batch form (/waittime 30 29 34 - 100s). Ambiguous input is refused
+        with a usage line instead of guessing."""
         if not await _admin(ev.sender_id):
             return
         arg = (ev.pattern_match.group(1) or "").strip()
@@ -2087,34 +2222,41 @@ def register(scrape_client, sm=None):
             await ev.reply("No target channels — add one with /target first.")
             return
         if not arg:
-            lines = ["⏱ **Wait times** (delay before following the bypassed link,"
-                     " counted from the LINK_BOT's short link):"]
-            for i, t in enumerate(targets):
-                w = int(t.get("wait_time") or 0)
-                lines.append(f"  {i+1}. `{t['id']}` — " + (f"**{w}s**" if w else "instant (0s)"))
-            lines.append("\nSet: /waittime <target #> <seconds> — e.g. /waittime 2 120. "
-                         "0 = instant. New targets are asked in the /target wizard.")
-            await ev.reply("\n".join(lines))
+            await ev.reply(_waittime_list_text(targets),
+                           parse_mode="HTML", link_preview=False)
             return
-        parts = arg.split()
-        if len(parts) != 2 or not parts[0].isdigit() or \
-                not (1 <= int(parts[0]) <= len(targets)):
-            await ev.reply("Usage: /waittime <target #> <seconds> — see /targets for numbers.")
+        if arg.lower() in ("refresh", "reload", "titles"):
+            await ev.reply(await _waittime_refresh_titles(targets),
+                           parse_mode="HTML", link_preview=False)
             return
-        secs = _parse_seconds(parts[1])
-        if secs is None:
-            await ev.reply(f"⚠️ `{parts[1]}` isn't a number of seconds — "
-                           f"e.g. /waittime {parts[0]} 120")
+        idxs, secs = _parse_wait_set(arg, len(targets))
+        if idxs is None:
+            await ev.reply(secs)          # the usage / validation message
             return
-        t = targets[int(parts[0]) - 1]
-        await DB.set_target_wait_time(t["id"], secs)
+        done, missing = [], []
+        for n in idxs:
+            t = targets[n - 1]
+            if await DB.set_target_wait_time(t["id"], secs) is None:
+                missing.append(n)
+            else:
+                done.append(n)
+        if not done:
+            await ev.reply("⚠️ Nothing was saved — those target numbers no longer "
+                           "exist. /waittime to list the current ones.")
+            return
+        head = (f"⏱ Wait time set to <b>{secs}s</b> on {len(done)} target(s):"
+                if secs else
+                f"⏱ Wait time cleared (instant) on {len(done)} target(s):")
+        lines = [head]
+        for n in done:
+            lines.append(f" • {n} — {_target_label_html(targets[n - 1])}")
         if secs:
-            await ev.reply(f"⏱ Target {parts[0]} (`{t['id']}`): wait time set to **{secs}s** — "
-                           "the bypassed link is followed only once the LINK_BOT link is "
-                           f"at least {secs}s old (already older = instant).")
-        else:
-            await ev.reply(f"⏱ Target {parts[0]} (`{t['id']}`): wait time cleared — "
-                           "bypassed links are followed instantly (old behavior).")
+            lines.append(f"\nThe bypassed link is followed only once the LINK_BOT's "
+                         f"short link is at least {secs}s old — an already older link "
+                         "is followed at once, never delayed twice.")
+        if missing:
+            lines.append(f"⚠️ Not found any more: {', '.join(map(str, missing))}")
+        await ev.reply("\n".join(lines), parse_mode="HTML", link_preview=False)
 
     @bot.on(events.NewMessage(pattern=r"^/targatelinkmode(?:\s+([\s\S]+))?$"))
     async def targatelinkmode_cmd(ev):
@@ -2404,13 +2546,25 @@ def register(scrape_client, sm=None):
     @bot.on(events.NewMessage(pattern=r"^/cancel$"))
     async def cancel(ev):
         _pending.pop(ev.sender_id, None)
+        await sessionwizard.cancel(ev.sender_id)   # v65: session wizard too
         await ev.reply("Cancelled.")
 
     @bot.on(events.NewMessage())
     async def wizard_answer(ev):
+        # v65: the session wizard owns every message from a user who is in it,
+        # including /cancel, before any other prompt is considered.
+        if sessionwizard.is_active(ev.sender_id) and await _admin(ev.sender_id):
+            await sessionwizard.handle(bot, ev)
+            return
         item = _pending.get(ev.sender_id)
-        if not item or not await _admin(ev.sender_id) or ev.raw_text.startswith("/"):
-            return  # a new /command cancels the pending wizard instead of being eaten
+        if not item or not await _admin(ev.sender_id):
+            return
+        if (ev.raw_text or "").startswith("/"):
+            # v65 FIX: a new command must END the old prompt. Before this the
+            # prompt stayed pending and silently ate the user's next plain
+            # message (e.g. an old /target wizard swallowing a /waittime value).
+            _pending.pop(ev.sender_id, None)
+            return
         kind, extra = item
         if kind == "target_id":
             tid = _parse_chat_id(ev.raw_text)
@@ -2529,6 +2683,55 @@ def register(scrape_client, sm=None):
         # simple fields: bypass_id / db_id
         _pending.pop(ev.sender_id, None)
         await _save_simple(ev, kind, _parse_chat_id(ev.raw_text))
+
+    # ---------- v65: live log-channel board ----------
+    @bot.on(events.NewMessage(pattern=r"^/addlogchannel(?:\s+([\s\S]+))?$"))
+    async def addlogchannel_cmd(ev):
+        """Attach the live board to a log channel (admin only). Bare = status.
+        The board is ONE Bot API message, edited in place, only while work runs."""
+        if not await _admin(ev.sender_id):
+            return
+        arg = (ev.pattern_match.group(1) or "").strip()
+        if not arg:
+            await ev.reply(await logboard.status_text(),
+                           parse_mode="HTML", link_preview=False)
+            return
+        cid = _channel_arg(arg)
+        if cid is None:
+            await ev.reply("⚠️ Couldn't read a channel from that.\nSend the channel id "
+                           "(-100…), its @username, or any message link from it "
+                           "(https://t.me/c/1234567890/12).")
+            return
+        ok, msg = await logboard.attach(cid)
+        await ev.reply(msg, parse_mode="HTML", link_preview=False)
+
+    @bot.on(events.NewMessage(pattern=r"^/removelogchannel$"))
+    async def removelogchannel_cmd(ev):
+        if not await _admin(ev.sender_id):
+            return
+        old = await logboard.detach()
+        if not old:
+            await ev.reply("📡 No log channel was set — nothing to remove. "
+                           "Add one with /addlogchannel <channel id>.")
+            return
+        await ev.reply(f"✅ Log channel removed (<code>{html.escape(str(old))}</code>) "
+                       "and its board message deleted.\nThe scraper keeps running; "
+                       "the board is simply silent now — /addlogchannel to bring it back.",
+                       parse_mode="HTML")
+
+    # ---------- v65: /generatesession wizard ----------
+    @bot.on(events.NewMessage(pattern=r"^/generatesession$"))
+    async def generatesession_cmd(ev):
+        if not await _admin(ev.sender_id):
+            return
+        if not ev.is_private:
+            await ev.reply("🔐 Run /generatesession in a PRIVATE chat with me — the "
+                           "API id, hash, phone, code and password it asks for have to "
+                           "be deletable afterwards, and in this chat I cannot delete "
+                           "your messages.")
+            return
+        _pending.pop(ev.sender_id, None)   # this wizard owns the conversation now
+        await sessionwizard.start(bot, ev)
 
     # ---------- view ----------
     @bot.on(events.NewMessage(pattern=r"^/targ(?:et|ate)s(_text)?$"))
@@ -3008,4 +3211,8 @@ async def start(scrape_client, sm=None):
     # v46: DB2 auto-index — startup tail-scan then every 30 min (manual DB2
     # posts get gated automatically; /dupescan is no longer required).
     _BG_TASKS.append(asyncio.ensure_future(_dedup_tail_scheduler(scrape_client)))
+    # v65: the live log board is a Bot API refresher — start it with the bot so
+    # it runs whether or not a userbot command path is active.
+    logboard.start()
+    _BG_TASKS.append(logboard._state["task"])
     return bot

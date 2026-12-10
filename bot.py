@@ -14,6 +14,7 @@ from flow import process_post, state, Abort
 import commands, db as DB
 import botapi
 import dedup  # v45: DB2 duplicate-skip gate
+import logboard  # v65: live log board (bot-published, read-only for workers)
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("tgscraper")
@@ -107,6 +108,9 @@ async def _parallel_one(client, cfg, msg, idx, name, resolved):
     and the next pass retries it, while the flooded account rests."""
     try:
         state.workers[name] = f"post {msg.id}: starting"
+        logboard.busy(name, "starting", post_id=msg.id,
+                      post_link=logboard.post_link(cfg["target_id"], msg.id),
+                      target=getattr(getattr(msg, "chat", None), "title", None))
         # v39.2: refetch the post with THIS account's client before touching it.
         # The dispatcher's reader (acc1) fetched these message objects, and a
         # photo/document's access_hash + file_reference are ACCOUNT-BOUND —
@@ -142,6 +146,7 @@ async def _parallel_one(client, cfg, msg, idx, name, resolved):
         resolved.add(msg.id)
     finally:
         state.workers.pop(name, None)
+        logboard.idle(name)  # v65: this userbot is free again
 
 
 async def _check_scrape_duplicate(target, caption, cfg, *, possible=False):
@@ -173,12 +178,21 @@ async def _parallel_pass(sm, target, cfg, last_id, pass_gen):
     # before this, a non-member account just made the pass die in the generic
     # 'scrape loop error' handler with no hint about the real cause
     try:
-        await reader.get_messages(target, limit=1)
+        _newest = await reader.get_messages(target, limit=1)
     except Exception as e:
         log.error("parallel: account 1 cannot READ target %s — %s: %s. "
                   "Every userbot must be a MEMBER of the target channel. Skipping pass.",
                   target, type(e).__name__, e)
         return
+    # v65: this probe already fetched the newest message, so cache the target's
+    # title + latest post link for /waittime here — zero extra Telegram calls.
+    if _newest:
+        try:
+            await DB.set_target_meta(
+                target, title=getattr(getattr(_newest[0], "chat", None), "title", None),
+                link=logboard.post_link(target, _newest[0].id))
+        except Exception:
+            pass
     async for msg in reader.iter_messages(target, min_id=last_id, reverse=True):
         if state.abort:
             state.abort = False
@@ -523,6 +537,10 @@ async def scrape_loop(sm):
                     log.exception("post %s failed", msg.id)
                     await DB.add_failure(msg.id, state.stage, e)
                     await DB.set_progress(target, msg.id)
+                finally:
+                    # v65: a failed / skipped / aborted post must never leave the
+                    # log board claiming work that is no longer running
+                    logboard.idle(None)
                 state.current_post = None
                 state.stage = "idle"
                 from config import POST_DELAY

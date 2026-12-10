@@ -1,4 +1,120 @@
 ================================================================================
+v65 - LIVE LOG-CHANNEL BOARD · /generatesession · /waittime TITLES + BATCH SET
+================================================================================
+Files changed: bot.py, botapi.py, db.py, flow.py (README.md, README_PATCH.txt
+updated). NEW files: logboard.py, sessionwizard.py. Upload all six Python files
+to the repo root and redeploy Render. No Mongo migration and no environment
+change: the new per-target cache fields (title / link / link_ts) appear by
+themselves on old targets, and the log channel is switched on at runtime.
+
+1) LIVE LOG BOARD — /addlogchannel · /removelogchannel
+- /addlogchannel <channel id | @username | any message link from it> verifies
+  the BOT can actually post there, posts ONE board message and remembers it.
+  Bare /addlogchannel shows the current state (set / not set, channel, board
+  message id, whether work is running, last post error).
+- The board shows what EVERY userbot is doing right now, one row each:
+  "Userbot 1: scraping" + the post link + its target title, "Userbot 2:
+  waiting 102s" (the live /waittime countdown), "Userbot 3: idle".
+- ONE message, EDITED in place, every 15 s, and ONLY while at least one userbot
+  is working. When the last one stops it is edited once to a "finished <time>
+  UTC — nothing is running" line (with the last post link) and then stays
+  silent; the same message starts updating again when the next post starts.
+  New messages are never produced while work runs — if the message is deleted
+  by hand, one new one is created and that becomes the board.
+- It is posted through the Bot API with BOT_TOKEN: the bot account, never a
+  userbot. The workers only WRITE state (a dict write); the board reads it.
+  No userbot call is spent on the board and a dead channel can never slow or
+  block the scraper.
+- A userbot that stops publishing (crash / killed post) stops counting as busy
+  after 5 minutes, so the board can never claim work that is not happening.
+- If the bot loses posting rights the failure is retried after 5 minutes and
+  the admin gets ONE DM per hour saying the board cannot post there.
+- /removelogchannel deletes the board message (best effort), unsets the
+  channel and confirms; the scraper keeps running.
+- Both commands are admin-only (owner + /addadmin).
+
+2) /generatesession — Telethon StringSession wizard (private chat only)
+- Steps, one message each: API ID -> API HASH -> phone (+country code) -> OTP
+  -> 2FA password ONLY when Telegram raises SessionPasswordNeededError -> the
+  session string. Exactly Telethon's own sequence: a FRESH
+  TelegramClient(StringSession(), api_id, api_hash), connect,
+  send_code_request(phone), sign_in(phone=…, code=…, phone_code_hash=sent.
+  phone_code_hash), and sign_in(password=…) for 2FA. The running userbot
+  sessions in the env are never touched or reused.
+- The string arrives in a <pre> block so it copies in one tap; if it would
+  exceed one message it is sent as plain text instead (still one tap).
+- Every value is validated (API id numeric, hash 32 hex, phone international,
+  code digits) and a bad answer keeps the same step with a hint instead of
+  failing the wizard.
+- api_id, api_hash, phone, OTP and password live only in memory, are never
+  echoed back and never logged. After the string is shown the wizard schedules
+  deletion of its prompts AND of your messages carrying those values after
+  2 minutes (best effort). If Telegram refuses to delete one of your messages
+  the bot says so plainly, in a message that is not itself deleted.
+- 5 minutes of inactivity times the wizard out and purges it at once; /cancel
+  purges immediately. The state is cleared on every exit path.
+- Refused in a group: the bot can only delete messages in the private chat.
+
+3) /waittime
+- The list now reads "1 — <title linked to the channel's latest post> — 102s"
+  and it is built from MongoDB only: no userbot call, no Bot API call. The
+  title + post link are cached while a userbot is already working — every
+  scraped post, and every scan pass (the pass already reads the newest message
+  to check channel access, so the link is free).
+- A target with nothing cached yet shows its id plus "(no title/link cached
+  yet)"; /waittime refresh re-reads the TITLES through the Bot API getChat (a
+  bot call, never a userbot) and leaves the post links alone (only the scraper
+  writes those).
+- Setting keeps the old single form /waittime <n> <secs> and adds batch:
+  /waittime 30 29 34 - 100s sets 100 s on targets 30, 29 and 34 ("=", ":" and
+  "to" work as the separator too; a trailing "s" is fine; 0 = instant).
+  Ambiguous input (/waittime 30 29 34 100, a lone number, two values after the
+  separator, an unknown target number) is refused with a usage line instead of
+  guessing. Duplicate numbers collapse; nothing is written unless the whole
+  line is valid.
+
+4) BUG / QUALITY PASS
+- A pending wizard prompt survived a different command: the next plain message
+  was silently eaten (an abandoned /target wizard could swallow a /waittime
+  value). Any new command now ends the old prompt.
+- In multi-userbot mode process_post wrote the GLOBAL stage in several places,
+  so /status and /progress showed whichever worker wrote last. Every stage now
+  goes through the per-worker recorder.
+- db.set_target_wait_time returns None for a target that no longer exists and
+  /waittime ignored it ("set" for nothing). It now checks and reports.
+- The new title/link cache is written with a targeted update (arrayFilters on
+  the target id), not by rewriting the targets list, so a cache refresh can
+  never drop a pause flag or wait time saved at the same moment. Old target
+  shapes are migrated on the first write.
+- HTML safety: titles are escaped in the board and in /waittime (a channel
+  title with < or & could break the message).
+- state.current_post is no longer left stale by parallel workers (only the
+  single-account path writes it).
+
+KNOWN, NOT REWRITTEN (reported, not changed)
+- The board is process memory: after a Render restart it starts empty and says
+  "nothing is running" until the first post of the new process.
+- Pause / wait time / link-mode changes still read-modify-write the targets
+  document; two admin commands fired in the same instant can still drop one
+  (pre-existing behaviour, out of scope for this pass).
+- A target the bot is not a member of keeps the title cached from the scrape;
+  /waittime refresh cannot read it from the Bot API.
+
+TESTED
+- 127 sandbox tests pass on this tree (80 of them new for v65): the board
+  lifecycle (1 send + N edits, silence when idle, finished line, recreated
+  message, attach/detach/status), escaping, staleness, every /waittime parse
+  form, the linked-title listing, the full /generatesession happy path + 2FA +
+  wrong OTP + timeout + cancel + undeletable messages + "values never logged",
+  and the flow publishing the post link and a decreasing waittime countdown.
+- The 47 v64 tests still pass (all four Telegram link hosts, the /targets
+  keyboard, the full mocked post chain), so the v64 fixes are intact.
+- The new tests fail on a pristine v64 checkout (34 assertion failures plus
+the two new modules missing), so they do reproduce the new behaviour.
+- Telegram I/O (both MTProto and the Bot API), Render and MongoDB were mocked,
+  not exercised live: no real userbot, no real bot token, no real Mongo.
+
+================================================================================
 v64 - EVERY OFFICIAL TELEGRAM LINK DOMAIN + 3-WIDE /targets KEYBOARD
 ================================================================================
 Files changed: scraper.py, flow.py, richboard.py (README.md, README_PATCH.txt
@@ -368,7 +484,31 @@ Each target's LINK_BOT is discovered per-post from the Download button's own `t.
 | `/removeavoid <n> <#>` | remove an avoid string |
 | `/targatelinkmode <n> button\|caption [text]` | **v42** change how target n's download link is found — inline Download button, or a hidden hyperlink behind the exact caption trigger text |
 | `/keepimages on\|off` | **v42** GLOBAL switch (default ON): OFF = every image the media bot sends is discarded; only videos/.srt/text reach the DB |
+| `/waittime [n s \| n1 n2 n3 - s \| refresh]` | **v65** list every target's title (linked to its latest post) and wait time, or set one/several at once; `/waittime 30 29 34 - 100s` |
+| `/addlogchannel [id \| @name \| link]` | **v65** live board in a log channel: one bot message, edited every 15 s only while work runs, showing what each userbot is doing; bare = status |
+| `/removelogchannel` | **v65** remove the board and unset the log channel |
+| `/generatesession` | **v65** private-chat wizard that returns a Telethon StringSession (API id, hash, phone, OTP, 2FA if enabled); values deleted after 2 minutes |
 | `/scan4duplicates <channel_id>` | **v43.3** find duplicate posts in a DB2 channel — scans **cover-post (photo) captions only** (video/.srt captions ignored), compares ONLY the story description (hashtag lines like `#uncensored #recommended`, the `Episode/Subtitle/Censorship/Rating/Network:` block and the `edited` tail stripped first), first-10-words fuzzy match (≥75%, difflib), clustered report with `t.me/c/…` links, chunked output; **read by the USERBOT** (bots are blocked from channel history — the userbot must be a member, use `/invite`); runs async without blocking the scraper |
+
+## v65 updates — live log board, session wizard, linked wait times
+- **Log channel board (`/addlogchannel`)** — one Bot API message in the channel
+  you name, edited in place every 15 s and only while a userbot is working:
+  `Userbot 1: scraping` + the post link, `Userbot 2: waiting 102s`,
+  `Userbot 3: idle`. When work stops it is edited once to a *finished* line and
+  goes silent; the next post starts it again. The board is the BOT's own
+  message: userbots only publish state, so no userbot call is ever spent on it.
+  `/removelogchannel` removes the message and the setting. Admin-only.
+- **`/generatesession`** — a five-step wizard (API id → hash → phone → OTP →
+  2FA password only if the account has one) that logs in with a FRESH Telethon
+  client and returns the `StringSession` in a one-tap copy block. The env
+  userbot sessions are never reused. Everything you send, and every prompt, is
+  deleted after 2 minutes (best effort — you are told if Telegram refuses);
+  5 minutes of silence or `/cancel` purges it immediately; nothing is logged.
+- **`/waittime`** — the list now reads `1 — <title linked to its latest post> —
+  102s` from cached data (no userbot call). The cache fills while the scraper
+  already has the post in hand; `/waittime refresh` re-reads titles through the
+  Bot API. Batch setting: `/waittime 30 29 34 - 100s`. Single-target setting is
+  unchanged; ambiguous input is refused with a usage line.
 
 ## v42 updates
 - **Caption download links:** the `/target` wizard now asks (after DB/DB2) "Is the download link in a Button or in the Caption?". Caption mode asks for the EXACT text holding the hidden hyperlink and stores mode + trigger per target in MongoDB. Scraping that target extracts the embedded URL (`MessageEntityTextUrl`, exact Unicode-folded match — 𝗗𝗼𝘄𝗻𝗹𝗼𝗮𝗱 𝗛𝗲𝗿𝗲 == "Download Here") instead of looking for a Download button: a `t.me/<bot>?start=…` caption link continues through the normal LINK_BOT → Short-link → bypass chain, while any other URL is treated as the short link itself and goes straight to bypass. Change the mode later with `/targatelinkmode` (progress is kept).

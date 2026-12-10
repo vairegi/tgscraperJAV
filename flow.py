@@ -19,6 +19,7 @@ from scraper import (find_button, parse_tg_start, iter_tg_starts, has_tg_link,
                      match_domain_rule)  # v39: domain-based bypass routing
 import db as DB
 import forwarder
+import logboard  # v65: live board — workers publish what they are doing
 
 class Abort(Exception):
     pass
@@ -280,6 +281,7 @@ async def _stage(name, txt):
         state.workers[name] = txt
     else:
         state.stage = txt
+    logboard.stage(name, txt)  # v65: the live log board shows this detail
 
 
 async def _wait_for_waittime(worker_name, wait_time, wait_start, msg_id):
@@ -300,10 +302,12 @@ async def _wait_for_waittime(worker_name, wait_time, wait_start, msg_id):
     while remaining > 0:
         if state.abort:
             raise Abort()
+        logboard.waiting(worker_name, remaining)
         await _stage(worker_name,
                      f"waittime: following bypassed link in {int(remaining)}s")
         await asyncio.sleep(min(remaining, 2.0))
         remaining = wait_time - (time.time() - wait_start)
+    logboard.busy(worker_name, "scraping")
 
 
 async def _bypass_once(client, endpoint, short_link, link_bot, msg, worker_name=None,
@@ -584,6 +588,15 @@ async def process_post(client, cfg, msg, worker_name=None):
     wait_time = int(cfg.get("wait_time") or 0)            # v59: per-target wait (s)
     wait_start = None                                     # v59: stamped at short-link capture
 
+    # v65: tell the live log board what this worker just picked up. This is a
+    # dict write — the board posts through the Bot API, so no userbot call is
+    # ever spent on the board and nothing here can slow the flow down.
+    logboard.busy(worker_name, "scraping", post_id=msg.id,
+                  post_link=logboard.post_link(target, msg.id),
+                  target=getattr(getattr(msg, "chat", None), "title", None))
+    if not worker_name:
+        state.current_post = msg.id
+
     if link_mode == "caption":
         # v42: the download URL is an EMBEDDED hyperlink inside the caption
         # text (no inline button at all). The exact trigger text carries a
@@ -665,7 +678,7 @@ async def process_post(client, cfg, msg, worker_name=None):
 
         # 1) click Download on the target post — WITH its start payload, so LINK_BOT
         #    serves the linked content instead of its generic welcome message
-        state.stage = f"clicking Download (LINK_BOT=@{link_bot})"
+        await _stage(worker_name, f"clicking Download (LINK_BOT=@{link_bot})")
         base_f = await _last_id(client, link_bot)
         # v51: custom button text (link_trigger) or the default Download
         _, _, followed_bot = await _follow_button(msg, link_trigger or BTN_DOWNLOAD, client)
@@ -678,7 +691,7 @@ async def process_post(client, cfg, msg, worker_name=None):
 
         # 2) LINK_BOT sends the linked message (Short link button) — or a link in
         #    text; if it answered with the generic welcome, re-send /start once
-        state.stage = f"waiting @{link_bot} short-link message"
+        await _stage(worker_name, f"waiting @{link_bot} short-link message")
         labels = await _link_btn_labels()
         fm = None
         for attempt in (1, 2):
@@ -701,7 +714,7 @@ async def process_post(client, cfg, msg, worker_name=None):
                 f"(wanted one of {labels} — add the new label with /linkbutton)")
 
         # 3) activate 'Short link' (or take the link straight from the text)
-        state.stage = "getting short link"
+        await _stage(worker_name, "getting short link")
         short_link = first_url(fm.text or "")
         if not short_link:
             res, b, _ = await _follow_button(fm, labels, client)
@@ -740,7 +753,7 @@ async def process_post(client, cfg, msg, worker_name=None):
     # video(s) themselves (e.g. @Hanimes_nation_bot). Detect that: after the
     # bypass, if the link bot has already delivered video files, collect them
     # DIRECTLY from the link bot and forward to DB — no 'final link' needed.
-    state.stage = f"waiting @{link_bot} final link"
+    await _stage(worker_name, f"waiting @{link_bot} final link")
     media = None
     fm2 = None
     try:
@@ -781,7 +794,7 @@ async def process_post(client, cfg, msg, worker_name=None):
         log.info("post %s: MEDIA_BOT=@%s (from @%s final link)", msg.id, bot, link_bot)
         await asyncio.sleep(STEP_DELAY)
         # 7) open Rias bot -> collect video(s) + .srt
-        state.stage = f"collecting media from @{bot}"
+        await _stage(worker_name, f"collecting media from @{bot}")
         base = await _last_id(client, bot)
         await client.send_message(bot, f"/start {payload}" if payload else "/start")
         media = await _collect_media(client, bot, base)
@@ -839,17 +852,27 @@ async def process_post(client, cfg, msg, worker_name=None):
     #    interleaving in DB, and DB2 inherits the same order via botapi's own
     #    per-DB mirror lock.
     bundle = vids + srts + other
+    _del_what = f"delivering post {msg.id} (cover+{len(bundle)} media) to DB"
     if worker_name:
-        state.workers[worker_name] = f"delivering post {msg.id} (cover+{len(bundle)} media) to DB"
+        state.workers[worker_name] = _del_what
     else:
-        state.stage = "sending cover post to DB"
+        state.stage = _del_what
+    logboard.stage(worker_name, _del_what)  # v65: board detail
     await forwarder.deliver_post_bundle(client, target, msg, bot, bundle, dbc)
 
     await DB.incr("posts_done"); await DB.incr("videos_sent", len(vids)); await DB.incr("srt_sent", len(srts))
     if other:
         await DB.incr("other_sent", len(other))
     await DB.set_last_post(target, msg.id)
+    # v65: cache the target's title + latest post link for /waittime (free —
+    # the post is already in hand, so listing never needs a userbot)
+    try:
+        await DB.set_target_meta(target, title=getattr(getattr(msg, "chat", None), "title", None),
+                                 link=logboard.post_link(target, msg.id))
+    except Exception:
+        pass
     if worker_name:
         state.workers[worker_name] = "idle"
     else:
         state.stage = "idle"
+    logboard.idle(worker_name)

@@ -41,16 +41,23 @@ async def get_targets():
                         # v59: seconds the bypassed link is held before being
                         # followed (0 = instant, the pre-v59 behavior)
                         "wait_time": int(t.get("wait_time") or 0),
-                        "duplicate_scan_enabled": t.get("duplicate_scan_enabled") is not False})
+                        "duplicate_scan_enabled": t.get("duplicate_scan_enabled") is not False,
+                        # v65: cached display metadata for /waittime — title and
+                        # the channel's latest post link, written while a userbot
+                        # is already working so listing never needs one.
+                        "title": t.get("title"), "link": t.get("link"),
+                        "link_ts": t.get("link_ts")})
         else:
             out.append({"id": t, "db_id": None, "paused": False, "db2_id": None,
                         "avoid": [], "link_mode": "button", "link_trigger": None,
-                        "wait_time": 0, "duplicate_scan_enabled": True})
+                        "wait_time": 0, "duplicate_scan_enabled": True,
+                        "title": None, "link": None, "link_ts": None})
     out = [t for t in out if t["id"] is not None]
     if not out and doc.get("target_id"):
         out = [{"id": doc["target_id"], "db_id": doc.get("db_id"), "paused": False,
                 "db2_id": None, "avoid": [], "link_mode": "button",
-                "link_trigger": None, "wait_time": 0, "duplicate_scan_enabled": True}]
+                "link_trigger": None, "wait_time": 0, "duplicate_scan_enabled": True,
+                "title": None, "link": None, "link_ts": None}]
     return out
 
 async def _save_targets(targets):
@@ -128,6 +135,47 @@ async def set_target_wait_time(tid, seconds):
             t["wait_time"] = max(0, int(seconds))
             return await _save_targets(targets)
     return None  # target not found
+
+async def set_target_meta(tid, title=None, link=None):
+    """v65: cache a target's display metadata — its TITLE and the link of its
+    latest post (t.me/c/…). Written while a userbot is already working (on a
+    scrape, or when a scan pass reads the newest message), so /waittime can
+    render titles with links WITHOUT ever spending a userbot call on listing.
+    Only the fields that are given are touched.
+    The write is TARGETED (arrayFilters on the element id) instead of replacing
+    the whole targets list, so a meta refresh from one worker can never drop a
+    pause flag / wait time another handler saved at the same moment."""
+    targets = await get_targets()
+    cur = next((t for t in targets if t["id"] == tid), None)
+    if cur is None:
+        return None  # target not found
+    upd = {}
+    if title and str(title) != cur.get("title"):
+        upd["targets.$[t].title"] = str(title)
+    if link and str(link) != cur.get("link"):
+        upd["targets.$[t].link"] = str(link)
+        upd["targets.$[t].link_ts"] = time.time()
+    if not upd:
+        return cur
+    try:
+        res = await db().config.update_one(
+            {"_id": "config", "targets.id": tid}, {"$set": upd},
+            array_filters=[{"t.id": tid}])
+        matched = getattr(res, "matched_count", 1)
+    except Exception:
+        matched = 0
+    if not matched:
+        # legacy target shape (plain ids / single target_id): migrate in place
+        for t in targets:
+            if t["id"] == tid:
+                for k, v in upd.items():
+                    t[k.split(".")[-1]] = v
+                await _save_targets(targets)
+                break
+        return next((t for t in await get_targets() if t["id"] == tid), cur)
+    for k, v in upd.items():
+        cur[k.split(".")[-1]] = v
+    return cur
 
 async def set_target_duplicate_scan(tid, enabled):
     """Persist the target's pre-scrape duplicate policy, not its index."""
